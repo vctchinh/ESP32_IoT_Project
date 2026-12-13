@@ -92,13 +92,6 @@ const int SERVO_STEP = 3;
 const float AREA_HALF_WIDTH_CM = 20.0;
 const float AREA_DEPTH_CM = 20.0;
 const unsigned long SERVO_SETTLE_MS = 100;
-const unsigned long SAMPLE_GAP_MS = 20;
-unsigned long currentSettleMs = SERVO_SETTLE_MS;
-
-const int SAMPLES_PER_ANGLE = 3;
-const float AGREE_CM = 1.5;
-float samples[SAMPLES_PER_ANGLE];
-int sampleCount = 0;
 
 int currentAngle = 0;
 int direction = 1;
@@ -416,41 +409,6 @@ void triggerPulse() {
 }
 
 // =====================================================
-// 14b. QUYẾT ĐỊNH TỪ NHIỀU LẦN ĐO (lọc nhiễu)
-// =====================================================
-
-bool sampleDecision(float &result) {
-
-  result = -1.0f;
-
-  for (int i = 0; i < sampleCount; i++) {
-    for (int j = i + 1; j < sampleCount; j++) {
-      if (samples[i] > 0 && samples[j] > 0 &&
-          fabsf(samples[i] - samples[j]) <= AGREE_CM) {
-        result = (samples[i] + samples[j]) / 2.0f;
-        return true;
-      }
-    }
-  }
-
-  if (sampleCount >= SAMPLES_PER_ANGLE) {
-    return true;
-  }
-
-  if (sampleCount >= 2) {
-    int valid = 0;
-    for (int i = 0; i < sampleCount; i++) {
-      if (samples[i] > 0) valid++;
-    }
-    if (valid == 0) {
-      return true;
-    }
-  }
-
-  return false;
-}
-
-// =====================================================
 // 15. SCAN + MEASURE
 // =====================================================
 
@@ -473,7 +431,7 @@ void updateScan() {
   switch (scanState) {
 
     case ST_SETTLE:
-      if (millis() - stateStartMs < currentSettleMs) {
+      if (millis() - stateStartMs < SERVO_SETTLE_MS) {
         return;
       }
       triggerPulse();
@@ -490,18 +448,9 @@ void updateScan() {
         return;
       }
 
-      samples[sampleCount++] = finished ? duration * 0.0343f / 2.0f : -1.0f;
-
-      float result;
-      if (!sampleDecision(result)) {
-        currentSettleMs = SAMPLE_GAP_MS;
-        stateStartMs = millis();
-        scanState = ST_SETTLE;
-        break;
-      }
-
-      if (result > 0) {
-        processDistance(result);
+      if (finished) {
+        float distance = duration * 0.0343f / 2.0f;
+        processDistance(distance);
       }
 
       bool atEnd = (direction > 0 && currentAngle >= SERVO_MAX_ANGLE) ||
@@ -519,9 +468,6 @@ void updateScan() {
       currentAngle += direction * SERVO_STEP;
       currentAngle = constrain(currentAngle, SERVO_MIN_ANGLE, SERVO_MAX_ANGLE);
       myServo.write(currentAngle);
-
-      sampleCount = 0;
-      currentSettleMs = SERVO_SETTLE_MS;
 
       stateStartMs = millis();
       scanState = ST_SETTLE;
