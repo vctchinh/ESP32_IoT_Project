@@ -13,15 +13,15 @@
 #include <WiFiClientSecure.h>
 #endif
 
-const char* MQTT_RADAR_TOPIC = "esp32/radar";
-const char* MQTT_MQ135_TOPIC = "esp32/mq135";
+constexpr const char* MQTT_RADAR_TOPIC = "esp32/radar";
+constexpr const char* MQTT_MQ135_TOPIC = "esp32/mq135";
 
-const char* MQTT_RELAY_CMD_TOPIC    = "esp32/relay/cmd";
-const char* MQTT_RELAY_STATE_TOPIC  = "esp32/relay/state";
-const char* MQTT_RELAY_STATUS_TOPIC = "esp32/relay/status";
+constexpr const char* MQTT_RELAY_CMD_TOPIC    = "esp32/relay/cmd";
+constexpr const char* MQTT_RELAY_STATE_TOPIC  = "esp32/relay/state";
+constexpr const char* MQTT_RELAY_STATUS_TOPIC = "esp32/relay/status";
 
-const char* MQTT_BUZZER_CMD_TOPIC   = "esp32/buzzer/cmd";
-const char* MQTT_BUZZER_STATE_TOPIC = "esp32/buzzer/state";
+constexpr const char* MQTT_BUZZER_CMD_TOPIC   = "esp32/buzzer/cmd";
+constexpr const char* MQTT_BUZZER_STATE_TOPIC = "esp32/buzzer/state";
 
 char mqttClientId[32];
 
@@ -52,35 +52,35 @@ bool isAlerting = false;
 
 Servo myServo;
 
-const int SERVO_PIN = 18;
+constexpr int SERVO_PIN = 18;
 
-const int SERVO_MIN_ANGLE = 0;
-const int SERVO_MAX_ANGLE = 180;
+constexpr int SERVO_MIN_ANGLE = 0;
+constexpr int SERVO_MAX_ANGLE = 180;
 
-const int SERVO_STEP = 3;
+constexpr int SERVO_STEP = 3;
 
-const float AREA_HALF_WIDTH_CM = 20.0;
-const float AREA_DEPTH_CM = 20.0;
-const unsigned long SERVO_SETTLE_MS = 100;
+constexpr float AREA_HALF_WIDTH_CM = 20.0;
+constexpr float AREA_DEPTH_CM = 20.0;
+constexpr uint32_t SERVO_SETTLE_MS = 100;
 
 int currentAngle = 0;
 int direction = 1;
 
 bool servoReady = false;
 
-const unsigned long SERVO_STARTUP_TIME = 500;
-unsigned long servoStartupMillis = 0;
+constexpr uint32_t SERVO_STARTUP_TIME = 500;
+uint32_t servoStartupMillis = 0;
 
-const int TRIG_PIN = 16;
-const int ECHO_PIN = 17;
+constexpr int TRIG_PIN = 16;
+constexpr int ECHO_PIN = 17;
 
-const float MAX_DISTANCE_CM = 29.0;
-const float MIN_DISTANCE_CM = 2.0;
+constexpr float MAX_DISTANCE_CM = 29.0;
+constexpr float MIN_DISTANCE_CM = 2.0;
 
-const unsigned long ECHO_TIMEOUT_US = 38000;
+constexpr uint32_t ECHO_TIMEOUT_US = 38000;
 
-volatile unsigned long echoRiseTime = 0;
-volatile unsigned long echoDuration = 0;
+volatile uint32_t echoRiseTime = 0;
+volatile uint32_t echoDuration = 0;
 volatile bool echoFinished = false;
 
 void IRAM_ATTR echoISR() {
@@ -88,7 +88,7 @@ void IRAM_ATTR echoISR() {
     echoRiseTime = micros();
   } else {
     if (echoRiseTime != 0) {
-      unsigned long dur = micros() - echoRiseTime;
+      uint32_t dur = micros() - echoRiseTime;
       echoRiseTime = 0;
       if (dur >= 100) {
         echoDuration = dur;
@@ -98,11 +98,11 @@ void IRAM_ATTR echoISR() {
   }
 }
 
-unsigned long echoWaitStartMicros = 0;
+uint32_t echoWaitStartMicros = 0;
 
 enum ScanState { ST_SETTLE, ST_WAIT_ECHO, ST_MOVE };
 ScanState scanState = ST_SETTLE;
-unsigned long stateStartMs = 0;
+uint32_t stateStartMs = 0;
 
 constexpr size_t ANGLE_COUNT = SERVO_MAX_ANGLE + 1;
 constexpr size_t POINT_LIMIT = (SERVO_MAX_ANGLE - SERVO_MIN_ANGLE) / SERVO_STEP + 1;
@@ -124,8 +124,8 @@ QueueHandle_t airQueue;
 uint32_t bootId;
 bool telemetryReady = false;
 
-const float NEIGHBOR_TOL_CM = 2.0;
-const int NEIGHBOR_RANGE_STEPS = 2;
+constexpr float NEIGHBOR_TOL_CM = 2.0;
+constexpr int NEIGHBOR_RANGE_STEPS = 2;
 
 void clearRawDistance() {
   for (float& distance : sweep.distance) {
@@ -140,34 +140,25 @@ WiFiClient wifiClient;
 #endif
 PubSubClient mqttClient(wifiClient);
 
-unsigned long previousWiFiMillis = 0;
-unsigned long previousMQTTMillis = 0;
+constexpr uint32_t RECONNECT_INTERVAL = 5000;
+uint32_t previousWiFiMillis = 0;
+uint32_t previousMQTTMillis = 0;
 
-const unsigned long RECONNECT_INTERVAL = 5000;
+struct Command {
+  bool relay;
+  bool on;
+};
+struct OutputState {
+  bool relay;
+  bool buzzer;
+};
+QueueHandle_t commandQueue;
+QueueHandle_t stateQueue;
 
-void updateWiFi() {
-
-  if (WiFi.status() == WL_CONNECTED) {
-    return;
-  }
-
-  unsigned long now = millis();
-
-  if (now - previousWiFiMillis < RECONNECT_INTERVAL) {
-    return;
-  }
-
-  previousWiFiMillis = now;
-
-  Serial.println("Connecting to WiFi...");
-
-  if (WIFI_SSID[0]) WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-}
-
-void publishRelayState() {
-  if (!mqttClient.connected()) return;
-  mqttClient.publish(MQTT_RELAY_STATE_TOPIC, relayState ? "ON" : "OFF", true); // retain
-}
+// Only the network task owns the MQTT client and the confirmed state snapshot.
+OutputState confirmed = {};
+bool awaitingState = false;
+bool stateDirty = false;
 
 void setBuzzer(bool on) {
   if (!buzzerReady || !ledcWrite(BUZZER_PIN, on ? 128 : 0)) {
@@ -175,49 +166,6 @@ void setBuzzer(bool on) {
     return;
   }
   buzzerState = on;
-}
-
-void publishBuzzerState() {
-  if (!mqttClient.connected()) return;
-  mqttClient.publish(MQTT_BUZZER_STATE_TOPIC, buzzerState ? "ON" : "OFF", true); // retain
-}
-
-void updateMQTT() {
-
-  if (WiFi.status() != WL_CONNECTED) {
-    return;
-  }
-
-  if (mqttClient.connected()) {
-    return;
-  }
-
-  unsigned long now = millis();
-
-  if (now - previousMQTTMillis < RECONNECT_INTERVAL) {
-    return;
-  }
-
-  previousMQTTMillis = now;
-
-  Serial.println("Connecting to MQTT Broker...");
-
-  if (mqttClient.connect(mqttClientId,
-                          MQTT_USER, MQTT_PASSWORD,
-                          MQTT_RELAY_STATUS_TOPIC, 1, true, "offline")) {
-
-    mqttClient.subscribe(MQTT_RELAY_CMD_TOPIC);
-    mqttClient.subscribe(MQTT_BUZZER_CMD_TOPIC);
-
-    mqttClient.publish(MQTT_RELAY_STATUS_TOPIC, "online", true);
-    publishRelayState();
-    publishBuzzerState();
-
-    Serial.println("MQTT Connected!");
-  } else {
-    Serial.print("MQTT connection failed: ");
-    Serial.println(mqttClient.state());
-  }
 }
 
 void setRelay(bool on) {
@@ -243,15 +191,13 @@ void setRelay(bool on) {
 }
 
 void processDistance(float distance) {
-
-  float rad = currentAngle * DEG_TO_RAD;
-  float x = distance * cosf(rad);
-  float y = distance * sinf(rad);
+  const float rad = currentAngle * DEG_TO_RAD;
+  const float x = distance * cosf(rad);
+  const float y = distance * sinf(rad);
 
   if (distance >= MIN_DISTANCE_CM && distance < MAX_DISTANCE_CM &&
       fabsf(x) <= AREA_HALF_WIDTH_CM + 0.5f &&
       y >= -0.5f && y <= AREA_DEPTH_CM + 0.5f) {
-
     sweep.distance[currentAngle] = roundf(distance * 10.0f) / 10.0f;
   }
 }
@@ -265,7 +211,6 @@ void finishScan() {
 }
 
 void triggerPulse() {
-
   noInterrupts();
   echoFinished = false;
   echoRiseTime = 0;
@@ -282,7 +227,6 @@ void triggerPulse() {
 }
 
 void updateScan() {
-
   if (!servoReady) {
     if (millis() - servoStartupMillis >= SERVO_STARTUP_TIME) {
       servoReady = true;
@@ -294,7 +238,6 @@ void updateScan() {
   }
 
   switch (scanState) {
-
     case ST_SETTLE:
       if (millis() - stateStartMs < SERVO_SETTLE_MS) {
         return;
@@ -306,7 +249,7 @@ void updateScan() {
     case ST_WAIT_ECHO: {
       noInterrupts();
       bool finished = echoFinished;
-      unsigned long duration = echoDuration;
+      uint32_t duration = echoDuration;
       interrupts();
 
       if (!finished && micros() - echoWaitStartMicros < ECHO_TIMEOUT_US) {
@@ -342,7 +285,7 @@ void updateScan() {
 
 bool hasNeighbor(const float* distances, int angle) {
   for (int step = 1; step <= NEIGHBOR_RANGE_STEPS; ++step) {
-    for (int sign : {-1, 1}) {
+    for (int sign = -1; sign <= 1; sign += 2) {
       const int other = angle + sign * step * SERVO_STEP;
       if (other >= SERVO_MIN_ANGLE && other <= SERVO_MAX_ANGLE &&
           distances[other] >= 0 &&
@@ -420,17 +363,115 @@ void callback(char* topic, byte* payload, unsigned int length) {
     return;
   }
 
-  if (strcmp(topic, MQTT_RELAY_CMD_TOPIC) == 0) {
-    setRelay(on);
-    publishRelayState();
-  } else if (strcmp(topic, MQTT_BUZZER_CMD_TOPIC) == 0) {
-    setBuzzer(on);
-    publishBuzzerState();
+  const bool relay = strcmp(topic, MQTT_RELAY_CMD_TOPIC) == 0;
+  if (!relay && strcmp(topic, MQTT_BUZZER_CMD_TOPIC) != 0) return;
+  const Command command = {relay, on};
+  if (xQueueSend(commandQueue, &command, 0) == pdPASS) {
+    awaitingState = true;
+  } else {
+    Serial.println("Command queue full");
+  }
+}
+
+void applyCommand() {
+  Command command;
+  if (!xQueueReceive(commandQueue, &command, 0)) return;
+  if (command.relay) {
+    setRelay(command.on);
+  } else {
+    setBuzzer(command.on);
+  }
+  const OutputState state = {relayState, buzzerState};
+  xQueueOverwrite(stateQueue, &state);
+}
+
+bool publishStates() {
+  return mqttClient.publish(MQTT_RELAY_STATE_TOPIC, confirmed.relay ? "ON" : "OFF", true) &&
+         mqttClient.publish(MQTT_BUZZER_STATE_TOPIC, confirmed.buzzer ? "ON" : "OFF", true);
+}
+
+bool connectBroker() {
+  if (!mqttClient.connect(mqttClientId, MQTT_USER, MQTT_PASSWORD,
+                          MQTT_RELAY_STATUS_TOPIC, 1, true, "offline")) {
+    Serial.printf("MQTT connection failed (%d)\n", mqttClient.state());
+    return false;
+  }
+
+  if (!mqttClient.subscribe(MQTT_RELAY_CMD_TOPIC) ||
+      !mqttClient.subscribe(MQTT_BUZZER_CMD_TOPIC) ||
+      !publishStates() ||
+      !mqttClient.publish(MQTT_RELAY_STATUS_TOPIC, "online", true)) {
+    Serial.println("MQTT session setup failed");
+    return false;
+  }
+
+  // Never replay pre-connection measurements as live notifications.
+  xQueueReset(radarQueue);
+  xQueueReset(airQueue);
+  stateDirty = false;
+  Serial.println("MQTT connected");
+  return true;
+}
+
+void resetConnection() {
+  // Close the transport so the broker can issue the offline will.
+  wifiClient.stop();
+  previousMQTTMillis = millis();
+}
+
+void serviceNetwork() {
+  // Process one command at a time and acknowledge only after the GPIO update.
+  if (awaitingState) {
+    if (!xQueueReceive(stateQueue, &confirmed, 0)) return;
+    awaitingState = false;
+    stateDirty = true;
+  }
+
+  const uint32_t now = millis();
+  if (WiFi.status() != WL_CONNECTED) {
+    if (mqttClient.connected()) resetConnection();
+    if (now - previousWiFiMillis >= RECONNECT_INTERVAL) {
+      previousWiFiMillis = now;
+      if (!WiFi.reconnect()) Serial.println("WiFi reconnect failed");
+    }
+    return;
+  }
+
+  if (!mqttClient.connected()) {
+    if (now - previousMQTTMillis < RECONNECT_INTERVAL) return;
+    if (!connectBroker()) resetConnection();
+    return;
+  }
+
+  if (stateDirty && !publishStates()) {
+    Serial.println("MQTT state publish failed");
+    resetConnection();
+    return;
+  }
+  stateDirty = false;
+  if (!mqttClient.loop()) {
+    resetConnection();
+    return;
+  }
+  if (awaitingState) return;
+  if (!publishScan() || !publishMQ135()) {
+    Serial.println("MQTT telemetry publish failed");
+    resetConnection();
+  }
+}
+
+void networkTask(void*) {
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  previousWiFiMillis = millis();
+  previousMQTTMillis = millis() - RECONNECT_INTERVAL;
+  for (;;) {
+    serviceNetwork();
+    vTaskDelay(pdMS_TO_TICKS(10));
   }
 }
 
 void setup() {
-
   Serial.begin(115200);
 
   pinMode(RELAY_PIN, OUTPUT);
@@ -447,26 +488,6 @@ void setup() {
   myServo.attach(SERVO_PIN, 500, 2400);
   if (!myServo.attached()) Serial.println("Servo initialization failed");
 
-  snprintf(mqttClientId, sizeof(mqttClientId), "esp32-%012llx", ESP.getEfuseMac());
-#ifdef MQTT_CA_CERT
-  wifiClient.setCACert(MQTT_CA_CERT);
-#endif
-  WiFi.mode(WIFI_STA);
-  if (WIFI_SSID[0]) WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-
-  mqttClient.setServer(MQTT_SERVER, MQTT_PORT);
-  mqttClient.setCallback(callback);
-  bootId = esp_random();
-  radarQueue = xQueueCreate(1, sizeof(Sweep));
-  airQueue = xQueueCreate(1, sizeof(AirSample));
-  if (!radarQueue || !airQueue || !mqttClient.setBufferSize(MQTT_CAPACITY)) {
-    Serial.println("Telemetry allocation failed");
-    return;
-  }
-
-  Serial.println("ESP32 Radar System Initialized!");
-  telemetryReady = true;
-
   buzzerReady = ledcAttachChannel(BUZZER_PIN, BUZZER_FREQ, 8, BUZZER_CHANNEL);
   setBuzzer(false);
 
@@ -475,27 +496,41 @@ void setup() {
   pinMode(LED_PIN, OUTPUT);
 
   digitalWrite(LED_PIN, LOW);
-}
 
-void loop() {
-  if (!telemetryReady) {
-    delay(1000);
+  bootId = esp_random();
+  if (!WIFI_SSID[0]) {
+    Serial.println("Missing WiFi settings in config.local.h");
+    return;
+  }
+  snprintf(mqttClientId, sizeof(mqttClientId), "esp32-%012llx",
+           static_cast<unsigned long long>(ESP.getEfuseMac()));
+#ifdef MQTT_CA_CERT
+  wifiClient.setCACert(MQTT_CA_CERT);
+#endif
+  mqttClient.setServer(MQTT_SERVER, MQTT_PORT);
+  mqttClient.setCallback(callback);
+  mqttClient.setSocketTimeout(3);
+  radarQueue = xQueueCreate(1, sizeof(Sweep));
+  airQueue = xQueueCreate(1, sizeof(AirSample));
+  commandQueue = xQueueCreate(1, sizeof(Command));
+  stateQueue = xQueueCreate(1, sizeof(OutputState));
+  if (!radarQueue || !airQueue || !commandQueue || !stateQueue ||
+      !mqttClient.setBufferSize(MQTT_CAPACITY)) {
+    Serial.println("Network allocation failed");
     return;
   }
 
-  updateWiFi();
-  updateMQTT();
+  // Broker timeouts must not stall local sensors.
+  telemetryReady = xTaskCreate(networkTask, "mqtt", 12288, nullptr, 1, nullptr) == pdPASS;
+  if (!telemetryReady) Serial.println("MQTT task creation failed");
+}
 
-  if (mqttClient.connected()) {
-    mqttClient.loop();
-  }
-
-  updateMQ135();
+void loop() {
   updateSoundLevel();
-
-  if (relayState) updateScan();
-  if (mqttClient.connected()) {
-    publishScan();
-    publishMQ135();
+  if (telemetryReady) {
+    applyCommand();
+    updateMQ135();
+    if (relayState) updateScan();
   }
+  delay(1);
 }
