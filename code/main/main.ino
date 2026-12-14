@@ -15,36 +15,27 @@
 const char* MQTT_RADAR_TOPIC = "esp32/radar";
 const char* MQTT_MQ135_TOPIC = "esp32/mq135";
 
-// Relay: tách riêng lệnh / trạng thái thật / trạng thái online-offline
 const char* MQTT_RELAY_CMD_TOPIC    = "esp32/relay/cmd";
 const char* MQTT_RELAY_STATE_TOPIC  = "esp32/relay/state";
 const char* MQTT_RELAY_STATUS_TOPIC = "esp32/relay/status";
 
-// Buzzer: dùng chung status với relay (cùng 1 ESP32)
 const char* MQTT_BUZZER_CMD_TOPIC   = "esp32/buzzer/cmd";
 const char* MQTT_BUZZER_STATE_TOPIC = "esp32/buzzer/state";
 
 char mqttClientId[32];
 
-//======================================================
-// Relay Config
-const int RELAY_PIN = 27;
-bool relayState = false;        // an toàn: mặc định không chạy cho tới khi có lệnh thật
-bool relayStateKnown = false;   // true khi đã nhận cmd từ broker (kể cả retained)
+constexpr int RELAY_PIN = 27;
+constexpr int RELAY_ON = RELAY_ACTIVE_LOW ? LOW : HIGH;
+constexpr int RELAY_OFF = RELAY_ACTIVE_LOW ? HIGH : LOW;
+bool relayState = false;
 
-//======================================================
-// Buzzer Config (passive buzzer, tần số không cố định qua ledc)
-const int BUZZER_PIN = 25;
-const int BUZZER_FREQ = 2000;      // Hz - tần số phát khi bật, chỉnh tùy ý
-const int BUZZER_RESOLUTION = 8;   // bit
-
+constexpr int BUZZER_PIN = 25;
+constexpr int BUZZER_FREQ = 2000;
+// Use a separate LEDC timer from the servo on ESP32 DevKit V1.
+constexpr int BUZZER_CHANNEL = 6;
+bool buzzerReady = false;
 bool buzzerState = false;
-bool buzzerStateKnown = false;     // fail-safe giống relayStateKnown
 
-//======================================================
-
-// =====================================================
-// MQ135 CONFIGURATION
 const int MQ135_PIN = 34;
 
 int mq135Value = 0;
@@ -226,7 +217,11 @@ void publishRelayState() {
 }
 
 void setBuzzer(bool on) {
-  ledcWriteTone(BUZZER_PIN, on ? BUZZER_FREQ : 0);
+  if (!buzzerReady || !ledcWrite(BUZZER_PIN, on ? 128 : 0)) {
+    Serial.println("Buzzer PWM unavailable");
+    return;
+  }
+  buzzerState = on;
 }
 
 void publishBuzzerState() {
@@ -281,20 +276,27 @@ void updateMQTT() {
 // 11. SERVO INITIALIZATION
 // =====================================================
 
-void initializeServo() {
+void setRelay(bool on) {
+  if (on == relayState) return;
+  if (on && !myServo.attached()) {
+    Serial.println("Servo unavailable");
+    return;
+  }
 
-  myServo.setPeriodHertz(50);
-  myServo.attach(SERVO_PIN, 500, 2400);
-
+  digitalWrite(RELAY_PIN, on ? RELAY_ON : RELAY_OFF);
+  relayState = on;
+  // A new session must never reuse a partial sweep or a pending packet.
+  clearRawDistance();
+  pendingPayload = "";
+  waitingPublish = false;
+  scanState = ST_SETTLE;
   currentAngle = SERVO_MIN_ANGLE;
-  myServo.write(SERVO_MIN_ANGLE);
-
   direction = 1;
-
-  servoStartupMillis = millis();
   servoReady = false;
-
-  Serial.println("Servo moving to 0 degrees...");
+  if (on) {
+    myServo.write(currentAngle);
+    servoStartupMillis = millis();
+  }
 }
 
 // =====================================================
@@ -585,48 +587,27 @@ void updateSoundLevel() {
 // =====================================================
 
 void callback(char* topic, byte* payload, unsigned int length) {
+  const bool on = length == 2 && memcmp(payload, "ON", 2) == 0;
+  if (!on && !(length == 3 && memcmp(payload, "OFF", 3) == 0)) {
+    Serial.println("Invalid command");
+    return;
+  }
 
-    String message = "";
-
-    for (unsigned int i = 0; i < length; i++) {
-        message += (char)payload[i];
-    }
-
-    if (String(topic) == MQTT_RELAY_CMD_TOPIC) {
-
-        if (message == "ON") {
-            digitalWrite(RELAY_PIN, LOW);
-            relayState = true;
-            Serial.println("RELAY: ON");
-        }
-        else if (message == "OFF") {
-            digitalWrite(RELAY_PIN, HIGH);
-            relayState = false;
-            Serial.println("RELAY: OFF");
-        }
-
-        relayStateKnown = true;
-        publishRelayState();   // xác nhận trạng thái thật cho web, không giả định
-    }
-    else if (String(topic) == MQTT_BUZZER_CMD_TOPIC) {
-
-        buzzerState = (message == "ON");
-        setBuzzer(buzzerState);
-        Serial.println(buzzerState ? "BUZZER: ON" : "BUZZER: OFF");
-
-        buzzerStateKnown = true;
-        publishBuzzerState();
-    }
+  if (strcmp(topic, MQTT_RELAY_CMD_TOPIC) == 0) {
+    setRelay(on);
+    publishRelayState();
+  } else if (strcmp(topic, MQTT_BUZZER_CMD_TOPIC) == 0) {
+    setBuzzer(on);
+    publishBuzzerState();
+  }
 }
-
-// =====================================================
-// 17. SETUP
-// =====================================================
 
 void setup() {
 
   Serial.begin(115200);
 
+  pinMode(RELAY_PIN, OUTPUT);
+  digitalWrite(RELAY_PIN, RELAY_OFF);
   clearRawDistance();
 
   pinMode(TRIG_PIN, OUTPUT);
@@ -635,7 +616,9 @@ void setup() {
 
   attachInterrupt(digitalPinToInterrupt(ECHO_PIN), echoISR, CHANGE);
 
-  initializeServo();
+  myServo.setPeriodHertz(50);
+  myServo.attach(SERVO_PIN, 500, 2400);
+  if (!myServo.attached()) Serial.println("Servo initialization failed");
 
   snprintf(mqttClientId, sizeof(mqttClientId), "esp32-%012llx", ESP.getEfuseMac());
 #ifdef MQTT_CA_CERT
@@ -650,21 +633,10 @@ void setup() {
 
   Serial.println("ESP32 Radar System Initialized!");
 
-  // Relay — mặc định an toàn: OFF, chờ xác nhận lệnh thật mới cho phép quét
-  pinMode(RELAY_PIN, OUTPUT);
-  digitalWrite(RELAY_PIN, HIGH); // tắt relay vật lý (logic HIGH = OFF theo callback hiện tại)
-  relayState = false;
-  relayStateKnown = false;
-
-  // Buzzer — mặc định an toàn: tắt, chờ xác nhận lệnh thật
-  ledcAttach(BUZZER_PIN, BUZZER_FREQ, BUZZER_RESOLUTION);
+  buzzerReady = ledcAttachChannel(BUZZER_PIN, BUZZER_FREQ, 8, BUZZER_CHANNEL);
   setBuzzer(false);
-  buzzerState = false;
-  buzzerStateKnown = false;
 
-  //MQ135
   pinMode(MQ135_PIN, INPUT);
-  //SoundSensor + Led
   pinMode(SOUNDSENSOR_PIN, INPUT);
   pinMode(LED_PIN, OUTPUT);
 
@@ -687,7 +659,7 @@ void loop() {
   updateMQ135();
   updateSoundLevel();
 
-  if (relayState && relayStateKnown) {
+  if (relayState) {
     updateScan();
     publishScan();
   }
