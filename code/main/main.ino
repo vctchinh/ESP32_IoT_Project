@@ -1,4 +1,5 @@
 #include <WiFi.h>
+#include <esp_random.h>
 #include <PubSubClient.h>
 #include <ESP32Servo.h>
 
@@ -36,40 +37,18 @@ constexpr int BUZZER_CHANNEL = 6;
 bool buzzerReady = false;
 bool buzzerState = false;
 
-const int MQ135_PIN = 34;
+constexpr int MQ135_PIN = 34;
+constexpr uint32_t MQ135_INTERVAL = 2000;
+uint32_t previousMQ135Millis = 0;
 
-int mq135Value = 0;
-
-unsigned long previousMQ135Millis = 0;
-const unsigned long MQ135_INTERVAL = 2000;
-// =====================================================
-
-
-// =====================================================
-// Sound Sensor + LED Configuration
-
-const int SOUNDSENSOR_PIN = 35;
-const int LED_PIN = 26;
-
-const int SOUND_THRESHOLD = 350;
-
-const unsigned long SOUND_READ_INTERVAL = 100;
-const unsigned long SOUNDSENSOR_INTERVAL = 5000;
-
-unsigned long previousSoundReadMillis = 0;
-unsigned long previousSoundSensorMillis = 0;
-
+constexpr int SOUNDSENSOR_PIN = 35;
+constexpr int LED_PIN = 26;
+constexpr int SOUND_THRESHOLD = 350;
+constexpr uint32_t SOUND_READ_INTERVAL = 100;
+constexpr uint32_t LED_HOLD_MS = 5000;
+uint32_t previousSoundReadMillis = 0;
+uint32_t lastLoudSample = 0;
 bool isAlerting = false;
-
-
-
-// =====================================================
-
-
-
-// =====================================================
-// 2. SERVO CONFIGURATION
-// =====================================================
 
 Servo myServo;
 
@@ -92,10 +71,6 @@ bool servoReady = false;
 const unsigned long SERVO_STARTUP_TIME = 500;
 unsigned long servoStartupMillis = 0;
 
-// =====================================================
-// 3. ULTRASONIC CONFIGURATION
-// =====================================================
-
 const int TRIG_PIN = 16;
 const int ECHO_PIN = 17;
 
@@ -103,10 +78,6 @@ const float MAX_DISTANCE_CM = 29.0;
 const float MIN_DISTANCE_CM = 2.0;
 
 const unsigned long ECHO_TIMEOUT_US = 38000;
-
-// =====================================================
-// 4. ECHO INTERRUPT
-// =====================================================
 
 volatile unsigned long echoRiseTime = 0;
 volatile unsigned long echoDuration = 0;
@@ -129,45 +100,38 @@ void IRAM_ATTR echoISR() {
 
 unsigned long echoWaitStartMicros = 0;
 
-// =====================================================
-// 5. SCAN STATE MACHINE
-// =====================================================
-
 enum ScanState { ST_SETTLE, ST_WAIT_ECHO, ST_MOVE };
 ScanState scanState = ST_SETTLE;
 unsigned long stateStartMs = 0;
 
-// =====================================================
-// 6. RADAR DATA STORAGE
-// =====================================================
+constexpr size_t ANGLE_COUNT = SERVO_MAX_ANGLE + 1;
+constexpr size_t POINT_LIMIT = (SERVO_MAX_ANGLE - SERVO_MIN_ANGLE) / SERVO_STEP + 1;
 
-struct RadarObject {
-  int angle;
-  float distance;
+// Each entry is a polar sample, not a distinct physical object.
+struct Sweep {
+  uint32_t id;
+  uint32_t capturedMs;
+  float distance[ANGLE_COUNT];
+};
+struct AirSample {
+  uint32_t capturedMs;
+  int value;
 };
 
-const int MAX_OBJECTS = 181;
-
-RadarObject objects[MAX_OBJECTS];
-
-int objectCount = 0;
-
-unsigned long scanId = 0;
+Sweep sweep = {};
+QueueHandle_t radarQueue;
+QueueHandle_t airQueue;
+uint32_t bootId;
+bool telemetryReady = false;
 
 const float NEIGHBOR_TOL_CM = 2.0;
 const int NEIGHBOR_RANGE_STEPS = 2;
 
-float rawDistance[MAX_OBJECTS];
-
 void clearRawDistance() {
-  for (int i = 0; i < MAX_OBJECTS; i++) {
-    rawDistance[i] = -1.0f;
+  for (float& distance : sweep.distance) {
+    distance = -1.0f;
   }
 }
-
-// =====================================================
-// 7. WIFI + MQTT CLIENT
-// =====================================================
 
 #ifdef MQTT_CA_CERT
 WiFiClientSecure wifiClient;
@@ -180,13 +144,6 @@ unsigned long previousWiFiMillis = 0;
 unsigned long previousMQTTMillis = 0;
 
 const unsigned long RECONNECT_INTERVAL = 5000;
-
-String pendingPayload = "";
-bool waitingPublish = false;
-
-// =====================================================
-// 8. WIFI CONNECTION
-// =====================================================
 
 void updateWiFi() {
 
@@ -207,10 +164,6 @@ void updateWiFi() {
   if (WIFI_SSID[0]) WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 }
 
-// =====================================================
-// 9. RELAY + BUZZER STATE PUBLISH (nguồn sự thật cho web)
-// =====================================================
-
 void publishRelayState() {
   if (!mqttClient.connected()) return;
   mqttClient.publish(MQTT_RELAY_STATE_TOPIC, relayState ? "ON" : "OFF", true); // retain
@@ -228,10 +181,6 @@ void publishBuzzerState() {
   if (!mqttClient.connected()) return;
   mqttClient.publish(MQTT_BUZZER_STATE_TOPIC, buzzerState ? "ON" : "OFF", true); // retain
 }
-
-// =====================================================
-// 10. MQTT CONNECTION
-// =====================================================
 
 void updateMQTT() {
 
@@ -253,7 +202,6 @@ void updateMQTT() {
 
   Serial.println("Connecting to MQTT Broker...");
 
-  // LWT: nếu mất kết nối đột ngột, broker tự publish "offline" (retained)
   if (mqttClient.connect(mqttClientId,
                           MQTT_USER, MQTT_PASSWORD,
                           MQTT_RELAY_STATUS_TOPIC, 1, true, "offline")) {
@@ -262,8 +210,8 @@ void updateMQTT() {
     mqttClient.subscribe(MQTT_BUZZER_CMD_TOPIC);
 
     mqttClient.publish(MQTT_RELAY_STATUS_TOPIC, "online", true);
-    publishRelayState();    // gửi ngay trạng thái thật, dù boot lần đầu hay reconnect sau mất điện
-    publishBuzzerState();   // tương tự cho buzzer
+    publishRelayState();
+    publishBuzzerState();
 
     Serial.println("MQTT Connected!");
   } else {
@@ -271,10 +219,6 @@ void updateMQTT() {
     Serial.println(mqttClient.state());
   }
 }
-
-// =====================================================
-// 11. SERVO INITIALIZATION
-// =====================================================
 
 void setRelay(bool on) {
   if (on == relayState) return;
@@ -287,8 +231,7 @@ void setRelay(bool on) {
   relayState = on;
   // A new session must never reuse a partial sweep or a pending packet.
   clearRawDistance();
-  pendingPayload = "";
-  waitingPublish = false;
+  xQueueReset(radarQueue);
   scanState = ST_SETTLE;
   currentAngle = SERVO_MIN_ANGLE;
   direction = 1;
@@ -298,10 +241,6 @@ void setRelay(bool on) {
     servoStartupMillis = millis();
   }
 }
-
-// =====================================================
-// 12. STORE DETECTED OBJECT
-// =====================================================
 
 void processDistance(float distance) {
 
@@ -313,89 +252,17 @@ void processDistance(float distance) {
       fabsf(x) <= AREA_HALF_WIDTH_CM + 0.5f &&
       y >= -0.5f && y <= AREA_DEPTH_CM + 0.5f) {
 
-    if (currentAngle >= 0 && currentAngle < MAX_OBJECTS) {
-      rawDistance[currentAngle] = roundf(distance * 10.0f) / 10.0f;
-    }
+    sweep.distance[currentAngle] = roundf(distance * 10.0f) / 10.0f;
   }
 }
-
-// =====================================================
-// 13. GENERATE JSON AND FINISH SCAN
-// =====================================================
 
 void finishScan() {
-
-  scanId++;
-
-  Serial.println();
-  Serial.println("========== SCAN COMPLETED ==========");
-
-  Serial.print("Scan ID: ");
-  Serial.println(scanId);
-
-  objectCount = 0;
-  int rawCount = 0;
-
-  for (int a = SERVO_MIN_ANGLE; a <= SERVO_MAX_ANGLE; a++) {
-
-    if (rawDistance[a] < 0) {
-      continue;
-    }
-
-    rawCount++;
-    bool hasNeighbor = false;
-
-    for (int k = 1; k <= NEIGHBOR_RANGE_STEPS && !hasNeighbor; k++) {
-      int lo = a - k * SERVO_STEP;
-      int hi = a + k * SERVO_STEP;
-
-      if (lo >= SERVO_MIN_ANGLE && rawDistance[lo] >= 0 &&
-          fabsf(rawDistance[lo] - rawDistance[a]) <= NEIGHBOR_TOL_CM) {
-        hasNeighbor = true;
-      }
-
-      if (hi <= SERVO_MAX_ANGLE && rawDistance[hi] >= 0 &&
-          fabsf(rawDistance[hi] - rawDistance[a]) <= NEIGHBOR_TOL_CM) {
-        hasNeighbor = true;
-      }
-    }
-
-    if (hasNeighbor && objectCount < MAX_OBJECTS) {
-      objects[objectCount].angle = a;
-      objects[objectCount].distance = rawDistance[a];
-      objectCount++;
-    }
-  }
-
-  String json = "";
-  json.reserve(64 + objectCount * 45);
-
-  json += "{\"scan_id\":";
-  json += String(scanId);
-  json += ",\"objects\":[";
-
-  for (int i = 0; i < objectCount; i++) {
-
-    if (i > 0) {
-      json += ",";
-    }
-
-    json += "{\"angle\":";
-    json += String(objects[i].angle);
-    json += ",\"distance\":";
-    json += String(objects[i].distance, 1);
-    json += "}";
-  }
-
-  json += "]}";
-
-  pendingPayload = json;
-  waitingPublish = true;
+  ++sweep.id;
+  sweep.capturedMs = millis();
+  xQueueOverwrite(radarQueue, &sweep);
+  clearRawDistance();
+  direction = -direction;
 }
-
-// =====================================================
-// 14. TRIGGER PULSE
-// =====================================================
 
 void triggerPulse() {
 
@@ -414,10 +281,6 @@ void triggerPulse() {
   echoWaitStartMicros = micros();
 }
 
-// =====================================================
-// 15. SCAN + MEASURE
-// =====================================================
-
 void updateScan() {
 
   if (!servoReady) {
@@ -427,10 +290,6 @@ void updateScan() {
       stateStartMs = millis();
       Serial.println("Servo ready. Start scanning.");
     }
-    return;
-  }
-
-  if (waitingPublish) {
     return;
   }
 
@@ -481,110 +340,78 @@ void updateScan() {
   }
 }
 
-// =====================================================
-// 16. PUBLISH SCAN DATA
-// =====================================================
-
-void publishScan() {
-
-  if (!waitingPublish) {
-    return;
+bool hasNeighbor(const float* distances, int angle) {
+  for (int step = 1; step <= NEIGHBOR_RANGE_STEPS; ++step) {
+    for (int sign : {-1, 1}) {
+      const int other = angle + sign * step * SERVO_STEP;
+      if (other >= SERVO_MIN_ANGLE && other <= SERVO_MAX_ANGLE &&
+          distances[other] >= 0 &&
+          fabsf(distances[other] - distances[angle]) <= NEIGHBOR_TOL_CM) {
+        return true;
+      }
+    }
   }
-
-  if (!mqttClient.connected()) {
-    return;
-  }
-
-  if (mqttClient.publish(MQTT_RADAR_TOPIC, pendingPayload.c_str())) {
-
-    Serial.println("MQTT Published successfully!");
-
-    objectCount = 0;
-    clearRawDistance();
-    pendingPayload = "";
-    waitingPublish = false;
-
-    direction = -direction;
-
-    Serial.println("Next scan started.");
-    Serial.println();
-  } else {
-    Serial.println("MQTT Publish failed. Retrying...");
-  }
+  return false;
 }
 
-// =====================================================
-// MQ135 Publish
-// =====================================================
+constexpr size_t JSON_CAPACITY = 128 + POINT_LIMIT * 36;
+constexpr size_t MQTT_CAPACITY = JSON_CAPACITY + 64;
 
-void publishMQ135() {
-
-  if (!mqttClient.connected()) {
-    return;
+bool publishScan() {
+  static Sweep sample;
+  static char json[JSON_CAPACITY];
+  if (!xQueueReceive(radarQueue, &sample, 0)) return true;
+  const uint32_t age = millis() - sample.capturedMs;
+  int n = snprintf(json, sizeof(json),
+                   "{\"scan_id\":%u,\"boot_id\":\"%08x\",\"age_ms\":%u,\"objects\":[",
+                   sample.id, bootId, age);
+  if (n < 0 || size_t(n) >= sizeof(json)) return false;
+  size_t used = n;
+  bool first = true;
+  for (int a = SERVO_MIN_ANGLE; a <= SERVO_MAX_ANGLE; a += SERVO_STEP) {
+    if (sample.distance[a] < 0 || !hasNeighbor(sample.distance, a)) continue;
+    n = snprintf(json + used, sizeof(json) - used,
+                 "%s{\"angle\":%d,\"distance\":%.1f}", first ? "" : ",", a, sample.distance[a]);
+    if (n < 0 || size_t(n) >= sizeof(json) - used) return false;
+    used += n;
+    first = false;
   }
-
-  mq135Value = analogRead(MQ135_PIN);
-
-  String json = "";
-  json.reserve(32);
-
-  json += "{\"value\":";
-  json += String(mq135Value);
-  json += "}";
-
-  if (mqttClient.publish(MQTT_MQ135_TOPIC, json.c_str())) {
-    // ok
-  } else {
-    Serial.println("MQ135 Publish failed!");
-  }
+  if (used + 3 > sizeof(json)) return false;
+  memcpy(json + used, "]}", 3);
+  return mqttClient.publish(MQTT_RADAR_TOPIC, json);
 }
 
-void updateMQ135(){
-  if (millis() - previousMQ135Millis >= MQ135_INTERVAL) {
-    previousMQ135Millis = millis();
-    publishMQ135();
-  }
+bool publishMQ135() {
+  AirSample sample;
+  if (!xQueueReceive(airQueue, &sample, 0)) return true;
+  char json[96];
+  const uint32_t age = millis() - sample.capturedMs;
+  const int n = snprintf(json, sizeof(json),
+                         "{\"value\":%d,\"boot_id\":\"%08x\",\"age_ms\":%u}",
+                         sample.value, bootId, age);
+  return n > 0 && size_t(n) < sizeof(json) && mqttClient.publish(MQTT_MQ135_TOPIC, json);
+}
+
+void updateMQ135() {
+  const uint32_t now = millis();
+  if (now - previousMQ135Millis < MQ135_INTERVAL) return;
+  previousMQ135Millis = now;
+  const AirSample sample = {now, analogRead(MQ135_PIN)};
+  xQueueOverwrite(airQueue, &sample);
 }
 
 void updateSoundLevel() {
-
-  unsigned long currentMillis = millis();
-
-  if (isAlerting) {
-
-    if (currentMillis - previousSoundSensorMillis >= SOUNDSENSOR_INTERVAL) {
-
-      digitalWrite(LED_PIN, LOW);
-      isAlerting = false;
-
-      Serial.println("Ket thuc canh bao");
-    }
-
-    return;
-  }
-
-  if (currentMillis - previousSoundReadMillis < SOUND_READ_INTERVAL) {
-    return;
-  }
-
-  previousSoundReadMillis = currentMillis;
-
-  int soundLevel = analogRead(SOUNDSENSOR_PIN);
-
-  if (soundLevel > SOUND_THRESHOLD) {
-
-    digitalWrite(LED_PIN, HIGH);
-
-    previousSoundSensorMillis = currentMillis;
+  const uint32_t now = millis();
+  if (now - previousSoundReadMillis < SOUND_READ_INTERVAL) return;
+  previousSoundReadMillis = now;
+  if (analogRead(SOUNDSENSOR_PIN) > SOUND_THRESHOLD) {
+    lastLoudSample = now;
     isAlerting = true;
-
-    Serial.println("CANH BAO: Am thanh bat thuong!");
+  } else if (now - lastLoudSample >= LED_HOLD_MS) {
+    isAlerting = false;
   }
+  digitalWrite(LED_PIN, isAlerting ? HIGH : LOW);
 }
-
-// =====================================================
-// MQTT CALLBACK (xử lý lệnh relay + buzzer)
-// =====================================================
 
 void callback(char* topic, byte* payload, unsigned int length) {
   const bool on = length == 2 && memcmp(payload, "ON", 2) == 0;
@@ -629,9 +456,16 @@ void setup() {
 
   mqttClient.setServer(MQTT_SERVER, MQTT_PORT);
   mqttClient.setCallback(callback);
-  mqttClient.setBufferSize(8192);
+  bootId = esp_random();
+  radarQueue = xQueueCreate(1, sizeof(Sweep));
+  airQueue = xQueueCreate(1, sizeof(AirSample));
+  if (!radarQueue || !airQueue || !mqttClient.setBufferSize(MQTT_CAPACITY)) {
+    Serial.println("Telemetry allocation failed");
+    return;
+  }
 
   Serial.println("ESP32 Radar System Initialized!");
+  telemetryReady = true;
 
   buzzerReady = ledcAttachChannel(BUZZER_PIN, BUZZER_FREQ, 8, BUZZER_CHANNEL);
   setBuzzer(false);
@@ -643,11 +477,11 @@ void setup() {
   digitalWrite(LED_PIN, LOW);
 }
 
-// =====================================================
-// 18. MAIN LOOP
-// =====================================================
-
 void loop() {
+  if (!telemetryReady) {
+    delay(1000);
+    return;
+  }
 
   updateWiFi();
   updateMQTT();
@@ -659,8 +493,9 @@ void loop() {
   updateMQ135();
   updateSoundLevel();
 
-  if (relayState) {
-    updateScan();
+  if (relayState) updateScan();
+  if (mqttClient.connected()) {
     publishScan();
+    publishMQ135();
   }
 }
