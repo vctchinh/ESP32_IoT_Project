@@ -1,5 +1,6 @@
 #include <WiFi.h>
 #include <esp_random.h>
+#include <inttypes.h>
 #include <PubSubClient.h>
 #include <ESP32Servo.h>
 
@@ -306,7 +307,8 @@ bool publishScan() {
   if (!xQueueReceive(radarQueue, &sample, 0)) return true;
   const uint32_t age = millis() - sample.capturedMs;
   int n = snprintf(json, sizeof(json),
-                   "{\"scan_id\":%u,\"boot_id\":\"%08x\",\"age_ms\":%u,\"objects\":[",
+                   "{\"scan_id\":%" PRIu32 ",\"boot_id\":\"%08" PRIx32
+                   "\",\"age_ms\":%" PRIu32 ",\"objects\":[",
                    sample.id, bootId, age);
   if (n < 0 || size_t(n) >= sizeof(json)) return false;
   size_t used = n;
@@ -330,7 +332,7 @@ bool publishMQ135() {
   char json[96];
   const uint32_t age = millis() - sample.capturedMs;
   const int n = snprintf(json, sizeof(json),
-                         "{\"value\":%d,\"boot_id\":\"%08x\",\"age_ms\":%u}",
+                         "{\"value\":%d,\"boot_id\":\"%08" PRIx32 "\",\"age_ms\":%" PRIu32 "}",
                          sample.value, bootId, age);
   return n > 0 && size_t(n) < sizeof(json) && mqttClient.publish(MQTT_MQ135_TOPIC, json);
 }
@@ -374,7 +376,7 @@ void callback(char* topic, byte* payload, unsigned int length) {
 }
 
 void applyCommand() {
-  Command command;
+  static Command command;
   if (!xQueueReceive(commandQueue, &command, 0)) return;
   if (command.relay) {
     setRelay(command.on);
