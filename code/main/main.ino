@@ -2,15 +2,15 @@
 #include <PubSubClient.h>
 #include <ESP32Servo.h>
 
-// =====================================================
-// 1. WIFI + MQTT CONFIGURATION
-// =====================================================
+#if __has_include("config.local.h")
+#include "config.local.h"
+#else
+#include "config.example.h"
+#endif
 
-const char* WIFI_SSID = "nytq";
-const char* WIFI_PASSWORD = "********";
-
-const char* MQTT_SERVER = "192.168.137.1";
-const int MQTT_PORT = 1883;
+#ifdef MQTT_CA_CERT
+#include <WiFiClientSecure.h>
+#endif
 
 const char* MQTT_RADAR_TOPIC = "esp32/radar";
 const char* MQTT_MQ135_TOPIC = "esp32/mq135";
@@ -24,7 +24,7 @@ const char* MQTT_RELAY_STATUS_TOPIC = "esp32/relay/status";
 const char* MQTT_BUZZER_CMD_TOPIC   = "esp32/buzzer/cmd";
 const char* MQTT_BUZZER_STATE_TOPIC = "esp32/buzzer/state";
 
-const char* MQTT_CLIENT_ID = "ESP32_Project";
+char mqttClientId[32];
 
 //======================================================
 // Relay Config
@@ -178,7 +178,11 @@ void clearRawDistance() {
 // 7. WIFI + MQTT CLIENT
 // =====================================================
 
+#ifdef MQTT_CA_CERT
+WiFiClientSecure wifiClient;
+#else
 WiFiClient wifiClient;
+#endif
 PubSubClient mqttClient(wifiClient);
 
 unsigned long previousWiFiMillis = 0;
@@ -209,7 +213,7 @@ void updateWiFi() {
 
   Serial.println("Connecting to WiFi...");
 
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  if (WIFI_SSID[0]) WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 }
 
 // =====================================================
@@ -255,8 +259,8 @@ void updateMQTT() {
   Serial.println("Connecting to MQTT Broker...");
 
   // LWT: nếu mất kết nối đột ngột, broker tự publish "offline" (retained)
-  if (mqttClient.connect(MQTT_CLIENT_ID,
-                          nullptr, nullptr,
+  if (mqttClient.connect(mqttClientId,
+                          MQTT_USER, MQTT_PASSWORD,
                           MQTT_RELAY_STATUS_TOPIC, 1, true, "offline")) {
 
     mqttClient.subscribe(MQTT_RELAY_CMD_TOPIC);
@@ -633,8 +637,12 @@ void setup() {
 
   initializeServo();
 
+  snprintf(mqttClientId, sizeof(mqttClientId), "esp32-%012llx", ESP.getEfuseMac());
+#ifdef MQTT_CA_CERT
+  wifiClient.setCACert(MQTT_CA_CERT);
+#endif
   WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  if (WIFI_SSID[0]) WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 
   mqttClient.setServer(MQTT_SERVER, MQTT_PORT);
   mqttClient.setCallback(callback);
